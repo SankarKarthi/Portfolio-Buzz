@@ -23,6 +23,65 @@ class MFPortfolioService:
     """Service for MF portfolio management and analysis"""
     
     @staticmethod
+    def apply_fifo(positions):
+        """
+        Apply First-In-First-Out (FIFO) logic to buy and sell mutual fund transactions.
+        """
+        by_scheme = {}
+        for p in positions:
+            code = p.get('scheme_code')
+            if not code:
+                continue
+            if code not in by_scheme:
+                by_scheme[code] = []
+            by_scheme[code].append(p)
+            
+        result = []
+        for code, txns in by_scheme.items():
+            # Sort: BUYs first if dates are identical
+            sorted_txns = sorted(
+                txns,
+                key=lambda x: (x.get('purchase_date', ''), 0 if float(x.get('units', 0)) >= 0 else 1)
+            )
+            
+            active_buys = []
+            for txn in sorted_txns:
+                units = float(txn.get('units', 0))
+                invested = float(txn.get('invested_amount', 0))
+                
+                # Normalize sign: a sell has negative units and negative invested
+                if units < 0:
+                    invested = -abs(invested)
+                elif units > 0:
+                    invested = abs(invested)
+                    
+                if units >= 0:
+                    active_buys.append({
+                        **txn,
+                        'units': units,
+                        'invested_amount': invested
+                    })
+                else:
+                    sell_units = abs(units)
+                    while sell_units > 0 and active_buys:
+                        first_buy = active_buys[0]
+                        buy_units = first_buy['units']
+                        
+                        if buy_units <= sell_units:
+                            sell_units -= buy_units
+                            active_buys.pop(0)
+                        else:
+                            new_units = buy_units - sell_units
+                            factor = new_units / buy_units
+                            first_buy['units'] = new_units
+                            first_buy['invested_amount'] = first_buy['invested_amount'] * factor
+                            sell_units = 0
+                            break
+            result.extend(active_buys)
+            
+        return result
+
+    @staticmethod
     def calculate_xirr(cashflows: List[Tuple[datetime, float]], guess=0.1) -> Optional[float]:
         """
         Calculate XIRR (Extended Internal Rate of Return) for irregular cashflows
@@ -210,7 +269,8 @@ class MFPortfolioService:
         """
         try:
             # Get all positions
-            positions = MFPosition.get_positions(user_email, portfolio_id)
+            raw_positions = MFPosition.get_positions(user_email, portfolio_id)
+            positions = MFPortfolioService.apply_fifo(raw_positions)
             
             if not positions:
                 return {
@@ -310,9 +370,9 @@ class MFPortfolioService:
         Optimized by fetching unique NAVs only once.
         """
         try:
-            positions = MFPosition.get_positions(user_email, portfolio_id)
+            raw_positions = MFPosition.get_positions(user_email, portfolio_id)
             
-            if not positions:
+            if not raw_positions:
                 return {
                     "success": True,
                     "summary": {
@@ -323,10 +383,31 @@ class MFPortfolioService:
                     }
                 }
 
+            # Build cashflows from raw transactions
+            cashflows = []
+            for position in raw_positions:
+                units = float(position.get("units", 0))
+                invested_amount = float(position.get("invested_amount", 0))
+                purchase_date_str = position.get("purchase_date")
+                
+                # Normalize sign: a sell has negative units and negative invested amount
+                if units < 0:
+                    invested_amount = -abs(invested_amount)
+                elif units > 0:
+                    invested_amount = abs(invested_amount)
+                    
+                if purchase_date_str:
+                    try:
+                        p_date = datetime.fromisoformat(purchase_date_str.replace('Z', '+00:00'))
+                        cashflows.append((p_date, -invested_amount))
+                    except: pass
+
+            # Apply FIFO
+            positions = MFPortfolioService.apply_fifo(raw_positions)
+
             total_invested = 0
             total_current_value = 0
             total_day_change = 0
-            cashflows = []
             scheme_codes = list(set(p.get("scheme_code") for p in positions if p.get("scheme_code")))
             
             # Fetch NAVs IN PARALLEL
@@ -352,12 +433,11 @@ class MFPortfolioService:
                             nav_map[code] = fund_data
                     except Exception as exc:
                         logger.error(f"Scheme {code} error: {exc}")
-
+ 
             for position in positions:
                 scheme_code = position.get("scheme_code")
                 invested_amount = position.get("invested_amount", 0)
                 units = position.get("units", 0)
-                purchase_date_str = position.get("purchase_date")
                 
                 nav_data = nav_map.get(scheme_code)
                 current_nav = nav_data.get("nav", 0) if nav_data else 0
@@ -367,12 +447,6 @@ class MFPortfolioService:
                 current_val = units * current_nav
                 total_current_value += current_val
                 total_day_change += (units * day_nav_change)
-                
-                if purchase_date_str:
-                    try:
-                        p_date = datetime.fromisoformat(purchase_date_str.replace('Z', '+00:00'))
-                        cashflows.append((p_date, -invested_amount))
-                    except: pass
 
             now = datetime.now()
             cashflows.append((now, total_current_value))
@@ -421,9 +495,9 @@ class MFPortfolioService:
         """
         try:
             # Get all positions
-            positions = MFPosition.get_positions(user_email, portfolio_id)
+            raw_positions = MFPosition.get_positions(user_email, portfolio_id)
             
-            if not positions:
+            if not raw_positions:
                 return {
                     "success": True,
                     "positions": [],
@@ -440,7 +514,7 @@ class MFPortfolioService:
                 }
             
             # Identify unique scheme codes to avoid redundant NAV fetching
-            scheme_codes = list(set(p.get("scheme_code") for p in positions if p.get("scheme_code")))
+            scheme_codes = list(set(p.get("scheme_code") for p in raw_positions if p.get("scheme_code")))
             
             # Fetch NAVs IN PARALLEL to significantly reduce wait time
             nav_map = {}
@@ -467,22 +541,46 @@ class MFPortfolioService:
                     except Exception as exc:
                         logger.error(f"Scheme {code} error: {exc}")
 
+            # Build cashflows from raw transactions for portfolio-wide and fund-wide XIRR
+            cashflows = []  # For XIRR calculation
+            fund_groups = {} # scheme_code -> {"cashflows": [], "current_value": 0}
+            
+            for position in raw_positions:
+                scheme_code = position.get("scheme_code")
+                units = float(position.get("units", 0))
+                invested_amount = float(position.get("invested_amount", 0))
+                purchase_date_str = position.get("purchase_date")
+                
+                # Normalize sign: a sell has negative units and negative invested amount (representing positive cashflow)
+                if units < 0:
+                    invested_amount = -abs(invested_amount)
+                elif units > 0:
+                    invested_amount = abs(invested_amount)
+                    
+                if scheme_code not in fund_groups:
+                    fund_groups[scheme_code] = {"cashflows": [], "current_value": 0}
+                    
+                if purchase_date_str:
+                    try:
+                        purchase_date = datetime.fromisoformat(purchase_date_str.replace('Z', '+00:00'))
+                        cashflows.append((purchase_date, -invested_amount))
+                        fund_groups[scheme_code]["cashflows"].append((purchase_date, -invested_amount))
+                    except:
+                        pass
+
+            # Apply FIFO to get active remaining holdings
+            positions = MFPortfolioService.apply_fifo(raw_positions)
+
             # Enrich positions with current NAV and calculate metrics
             enriched_positions = []
             total_invested = 0
             total_current_value = 0
             total_day_change = 0
-            cashflows = []  # For XIRR calculation
-            
-            # For per-fund XIRR
-            fund_groups = {} # scheme_code -> {"cashflows": [], "current_value": 0}
 
             for position in positions:
                 scheme_code = position.get("scheme_code")
                 units = position.get("units", 0)
                 invested_amount = position.get("invested_amount", 0)
-                purchase_date_str = position.get("purchase_date")
-                purchase_nav = position.get("purchase_nav", 0)
                 
                 # Get current NAV from optimized map
                 fund_data = nav_map.get(scheme_code)
@@ -503,19 +601,8 @@ class MFPortfolioService:
                 total_current_value += current_value
                 total_day_change += day_change
                 
-                if scheme_code not in fund_groups:
-                    fund_groups[scheme_code] = {"cashflows": [], "current_value": 0}
-                
-                # Add cashflow for XIRR (negative for investment)
-                if purchase_date_str:
-                    try:
-                        purchase_date = datetime.fromisoformat(purchase_date_str.replace('Z', '+00:00'))
-                        cashflows.append((purchase_date, -invested_amount))
-                        fund_groups[scheme_code]["cashflows"].append((purchase_date, -invested_amount))
-                    except:
-                        pass
-                
-                fund_groups[scheme_code]["current_value"] += current_value
+                if scheme_code in fund_groups:
+                    fund_groups[scheme_code]["current_value"] += current_value
                 
                 # Enrich position
                 enriched_position = {

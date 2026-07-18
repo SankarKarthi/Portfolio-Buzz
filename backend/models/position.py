@@ -21,16 +21,28 @@ class Position:
         position_id = str(uuid.uuid4())
         now = datetime.utcnow()
         
+        txn_type = data.get("transaction_type", "BUY").upper()
+        qty = float(data.get("quantity", 0))
+        invested = float(data.get("invested_amount", 0))
+        
+        if txn_type == "SELL":
+            qty = -abs(qty)
+            invested = -abs(invested)
+        else:
+            qty = abs(qty)
+            invested = abs(invested)
+            
         position_doc = {
             "position_id": position_id,
             "user_email": data.get("user_email").lower(),
             "symbol": data.get("symbol", "").upper(),
-            "quantity": float(data.get("quantity", 0)),
+            "quantity": qty,
             "buy_date": data.get("buy_date"),  # ISO format YYYY-MM-DD
-            "invested_amount": float(data.get("invested_amount", 0)),
+            "invested_amount": invested,
             "nifty_value": float(data.get("nifty_value", 0)),
             "portfolio_id": data.get("portfolio_id", "default"),
             "portfolio_name": data.get("portfolio_name", "My Portfolio"),
+            "transaction_type": txn_type,
             "created_at": now.isoformat(),
             "updated_at": now.isoformat()
         }

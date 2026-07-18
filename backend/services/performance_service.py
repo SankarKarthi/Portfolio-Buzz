@@ -120,43 +120,47 @@ class PerformanceService:
         data_points = []
         current_date = earliest_date.replace(day=1)  # Start of month
         
+        from services.portfolio_service import PortfolioService
+        
         while current_date <= today:
             # Calculate portfolio value at this date
-            portfolio_invested = 0
             portfolio_value = 0
             nifty_value = 0
+            
+            # Filter and apply FIFO to positions up to this date
+            pos_up_to_date = []
+            for p in positions:
+                try:
+                    buy_dt = datetime.strptime(p['buy_date'], "%Y-%m-%d").date()
+                    if buy_dt <= current_date:
+                        pos_up_to_date.append(p)
+                except:
+                    continue
+            
+            fifo_pos = PortfolioService.apply_fifo(pos_up_to_date)
+            portfolio_invested = sum(p.get('invested_amount', 0) for p in fifo_pos)
             
             # Get Nifty price at this evaluation date
             nifty_price_at_eval = PerformanceService._get_closest_nifty_price(
                 current_date, nifty_prices, current_nifty
             )
             
-            # Process all positions up to this date
-            for p in positions:
-                try:
-                    buy_dt = datetime.strptime(p['buy_date'], "%Y-%m-%d").date()
-                    if buy_dt <= current_date:
-                        invested = p.get('invested_amount', 0)
-                        qty = p.get('quantity', 0)
-                        symbol = p.get('symbol')
-                        nifty_at_purchase = p.get('nifty_value', 0)
-                        
-                        portfolio_invested += invested
-                        
-                        # Calculate current value of this position
-                        if symbol in current_prices:
-                            portfolio_value += qty * current_prices[symbol]
-                        
-                        # CORRECT Nifty calculation:
-                        # For this specific transaction, calculate:
-                        # 1. How many Nifty units were bought: invested / nifty_at_purchase
-                        # 2. What those units are worth at evaluation date: units × nifty_price_at_eval
-                        if nifty_at_purchase > 0 and nifty_price_at_eval > 0:
-                            nifty_units_for_this_transaction = invested / nifty_at_purchase
-                            value_at_eval_date = nifty_units_for_this_transaction * nifty_price_at_eval
-                            nifty_value += value_at_eval_date
-                except:
-                    continue
+            # Process FIFO-adjusted positions up to this date
+            for p in fifo_pos:
+                qty = p.get('quantity', 0)
+                symbol = p.get('symbol')
+                invested = p.get('invested_amount', 0)
+                nifty_at_purchase = p.get('nifty_value', 0)
+                
+                # Calculate current value of this position
+                if symbol in current_prices:
+                    portfolio_value += qty * current_prices[symbol]
+                
+                # CORRECT Nifty calculation
+                if nifty_at_purchase > 0 and nifty_price_at_eval > 0:
+                    nifty_units_for_this_transaction = invested / nifty_at_purchase
+                    value_at_eval_date = nifty_units_for_this_transaction * nifty_price_at_eval
+                    nifty_value += value_at_eval_date
             
             if portfolio_invested > 0:
                 # For historical dates (not today), use invested amount as portfolio baseline
@@ -177,29 +181,32 @@ class PerformanceService:
             if current_date > today:
                 # Add final data point for today if not already included
                 if not data_points or data_points[-1]["date"] != today.strftime("%Y-%m-%d"):
-                    portfolio_invested = 0
-                    portfolio_value = 0
-                    nifty_value = 0
-                    
+                    pos_up_to_today = []
                     for p in positions:
                         try:
                             buy_dt = datetime.strptime(p['buy_date'], "%Y-%m-%d").date()
                             if buy_dt <= today:
-                                invested = p.get('invested_amount', 0)
-                                qty = p.get('quantity', 0)
-                                symbol = p.get('symbol')
-                                nifty_at_purchase = p.get('nifty_value', 0)
-                                
-                                portfolio_invested += invested
-                                
-                                if symbol in current_prices:
-                                    portfolio_value += qty * current_prices[symbol]
-                                
-                                if nifty_at_purchase > 0 and current_nifty > 0:
-                                    nifty_units = invested / nifty_at_purchase
-                                    nifty_value += nifty_units * current_nifty
+                                pos_up_to_today.append(p)
                         except:
                             continue
+                    
+                    fifo_pos_today = PortfolioService.apply_fifo(pos_up_to_today)
+                    portfolio_invested = sum(p.get('invested_amount', 0) for p in fifo_pos_today)
+                    portfolio_value = 0
+                    nifty_value = 0
+                    
+                    for p in fifo_pos_today:
+                        qty = p.get('quantity', 0)
+                        symbol = p.get('symbol')
+                        invested = p.get('invested_amount', 0)
+                        nifty_at_purchase = p.get('nifty_value', 0)
+                        
+                        if symbol in current_prices:
+                            portfolio_value += qty * current_prices[symbol]
+                        
+                        if nifty_at_purchase > 0 and current_nifty > 0:
+                            nifty_units = invested / nifty_at_purchase
+                            nifty_value += nifty_units * current_nifty
                     
                     data_points.append({
                         "date": today.strftime("%Y-%m-%d"),
