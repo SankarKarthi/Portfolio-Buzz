@@ -133,6 +133,65 @@ class PortfolioService:
             return None
 
     @staticmethod
+    def apply_fifo(positions):
+        """
+        Apply First-In-First-Out (FIFO) logic to buy and sell transactions.
+        """
+        by_symbol = {}
+        for p in positions:
+            sym = p.get('symbol')
+            if not sym:
+                continue
+            if sym not in by_symbol:
+                by_symbol[sym] = []
+            by_symbol[sym].append(p)
+            
+        result = []
+        for sym, txns in by_symbol.items():
+            # Sort: BUYs first if dates are identical
+            sorted_txns = sorted(
+                txns,
+                key=lambda x: (x.get('buy_date', ''), 0 if float(x.get('quantity', 0)) >= 0 else 1)
+            )
+            
+            active_buys = []
+            for txn in sorted_txns:
+                qty = float(txn.get('quantity', 0))
+                invested = float(txn.get('invested_amount', 0))
+                
+                # Normalize sign: a sell has negative quantity and negative invested
+                if qty < 0:
+                    invested = -abs(invested)
+                elif qty > 0:
+                    invested = abs(invested)
+                    
+                if qty >= 0:
+                    active_buys.append({
+                        **txn,
+                        'quantity': qty,
+                        'invested_amount': invested
+                    })
+                else:
+                    sell_qty = abs(qty)
+                    while sell_qty > 0 and active_buys:
+                        first_buy = active_buys[0]
+                        buy_qty = first_buy['quantity']
+                        
+                        if buy_qty <= sell_qty:
+                            sell_qty -= buy_qty
+                            active_buys.pop(0)
+                        else:
+                            new_qty = buy_qty - sell_qty
+                            factor = new_qty / buy_qty
+                            first_buy['quantity'] = new_qty
+                            first_buy['invested_amount'] = first_buy['invested_amount'] * factor
+                            sell_qty = 0
+                            break
+            result.extend(active_buys)
+            
+        return result
+
+    @staticmethod
     def create_position(data):
         """Create a new position with automatic Nifty fetch"""
         buy_date_str = data.get("buy_date")
@@ -154,7 +213,8 @@ class PortfolioService:
         # If no portfolio_id or 'default', we can fetch all or filter by 'default'
         # Current logic in model defaults to fetching all if None, or specific if provided.
         # Let's stick to what's passed, which is likely 'default' from the route.
-        positions = Position.get_positions(user_email, portfolio_id)
+        raw_positions = Position.get_positions(user_email, portfolio_id)
+        positions = PortfolioService.apply_fifo(raw_positions)
         
         total_invested = 0.0
         total_current = 0.0
@@ -284,8 +344,9 @@ class PortfolioService:
         transactions = []
         symbol_holdings = {}
         
-        total_invested = 0.0
-        total_nifty_units = 0.0
+        fifo_positions = PortfolioService.apply_fifo(positions)
+        total_invested = sum(p.get('invested_amount', 0) for p in fifo_positions)
+        total_nifty_units = sum(p.get('invested_amount', 0) / p.get('nifty_value') for p in fifo_positions if p.get('nifty_value', 0) > 0)
         
         # 1. Process historical buys
         for p in positions:
@@ -299,14 +360,16 @@ class PortfolioService:
             sym = p.get('symbol')
             nifty_val = p.get('nifty_value', 0)
             
-            total_invested += invested
+            # Normalize sign for cashflows if quantity is negative (a sell)
+            if qty < 0:
+                invested = -abs(invested)
+            elif qty > 0:
+                invested = abs(invested)
             
             # Cashflows (money out is negative)
             portfolio_flows.append((buy_dt, -invested))
             
             if nifty_val > 0:
-                units = invested / nifty_val
-                total_nifty_units += units
                 nifty_flows.append((buy_dt, -invested))
                 
             # Holdings

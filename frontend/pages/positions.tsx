@@ -20,6 +20,7 @@ interface Position {
     portfolio_id: string;
     portfolio_name: string;
     created_at: string;
+    transaction_type?: string;
 }
 
 interface GroupedPosition {
@@ -33,6 +34,80 @@ interface GroupedPosition {
 
 type SortField = 'symbol' | 'totalInvested' | 'totalQuantity' | 'transactionCount';
 type SortDirection = 'asc' | 'desc';
+
+function applyFifo(positions: any[], isMf: boolean = false) {
+    const qtyField = isMf ? 'units' : 'quantity';
+    const dateField = isMf ? 'purchase_date' : 'buy_date';
+    const groupKey = isMf ? 'scheme_code' : 'symbol';
+
+    const byGroup: Record<string, any[]> = {};
+    positions.forEach(p => {
+        const key = p[groupKey];
+        if (!key) return;
+        if (!byGroup[key]) {
+            byGroup[key] = [];
+        }
+        byGroup[key].push(p);
+    });
+
+    const result: any[] = [];
+    Object.keys(byGroup).forEach(key => {
+        const txns = byGroup[key];
+        // Sort ascending by date, with buys (qty >= 0) before sells (qty < 0)
+        const sortedTxns = [...txns].sort((a, b) => {
+            const dateA = a[dateField] || '';
+            const dateB = b[dateField] || '';
+            if (dateA !== dateB) {
+                return dateA.localeCompare(dateB);
+            }
+            const qtyA = Number(a[qtyField]) || 0;
+            const qtyB = Number(b[qtyField]) || 0;
+            const isBuyA = qtyA >= 0 ? 0 : 1;
+            const isBuyB = qtyB >= 0 ? 0 : 1;
+            return isBuyA - isBuyB;
+        });
+
+        const activeBuys: any[] = [];
+        sortedTxns.forEach(txn => {
+            const qty = Number(txn[qtyField]) || 0;
+            let invested = Number(txn.invested_amount) || 0;
+
+            if (qty < 0) {
+                invested = -Math.abs(invested);
+            } else if (qty > 0) {
+                invested = Math.abs(invested);
+            }
+
+            if (qty >= 0) {
+                activeBuys.push({
+                    ...txn,
+                    [qtyField]: qty,
+                    invested_amount: invested
+                });
+            } else {
+                let sellQty = Math.abs(qty);
+                while (sellQty > 0 && activeBuys.length > 0) {
+                    const firstBuy = activeBuys[0];
+                    const buyQty = firstBuy[qtyField];
+
+                    if (buyQty <= sellQty) {
+                        sellQty -= buyQty;
+                        activeBuys.shift();
+                    } else {
+                        const newQty = buyQty - sellQty;
+                        const factor = newQty / buyQty;
+                        firstBuy[qtyField] = newQty;
+                        firstBuy.invested_amount = firstBuy.invested_amount * factor;
+                        sellQty = 0;
+                        break;
+                    }
+                }
+            }
+        });
+        result.push(...activeBuys);
+    });
+    return result;
+}
 
 export default function MyPositionsPage() {
     const router = useRouter();
@@ -51,8 +126,10 @@ export default function MyPositionsPage() {
         quantity: '',
         buy_date: '',
         invested_amount: '',
+        transaction_type: 'BUY',
     });
     const [submitting, setSubmitting] = useState(false);
+    const [selectedStockOption, setSelectedStockOption] = useState('');
     const [error, setError] = useState<string | null>(null);
     const [positionToDelete, setPositionToDelete] = useState<{ id: string, symbol: string } | null>(null);
     const [isDeletingPosition, setIsDeletingPosition] = useState(false);
@@ -95,7 +172,9 @@ export default function MyPositionsPage() {
     const groupedPositions = useMemo(() => {
         const groups: Record<string, GroupedPosition> = {};
 
-        positions.forEach(pos => {
+        // Calculate correct totalQuantity and totalInvested using FIFO
+        const activePositions = applyFifo(positions, false);
+        activePositions.forEach(pos => {
             if (!groups[pos.symbol]) {
                 groups[pos.symbol] = {
                     symbol: pos.symbol,
@@ -109,16 +188,25 @@ export default function MyPositionsPage() {
 
             groups[pos.symbol].totalQuantity += pos.quantity;
             groups[pos.symbol].totalInvested += pos.invested_amount;
-            groups[pos.symbol].transactionCount += 1;
-            groups[pos.symbol].transactions.push(pos);
         });
 
-        Object.values(groups).forEach(group => {
-            group.avgPrice = group.totalInvested / group.totalQuantity;
+        // Populate transaction history from raw positions list
+        positions.forEach(pos => {
+            if (groups[pos.symbol]) {
+                groups[pos.symbol].transactionCount += 1;
+                groups[pos.symbol].transactions.push(pos);
+            }
+        });
+
+        // Filter out fully sold groups
+        const activeGroups = Object.values(groups).filter(g => g.totalQuantity > 0.0001);
+
+        activeGroups.forEach(group => {
+            group.avgPrice = group.totalQuantity > 0 ? group.totalInvested / group.totalQuantity : 0;
             group.transactions.sort((a, b) => new Date(b.buy_date).getTime() - new Date(a.buy_date).getTime());
         });
 
-        const sorted = Object.values(groups).sort((a, b) => {
+        const sorted = activeGroups.sort((a, b) => {
             const aVal = a[sortField];
             const bVal = b[sortField];
 
@@ -146,6 +234,7 @@ export default function MyPositionsPage() {
     const handleStockSelect = async (ticker: string) => {
         setSelectedStock(ticker);
         setFormData(prev => ({ ...prev, symbol: ticker }));
+        setSelectedStockOption(ticker);
         setIsStockSearchOpen(false);
         setIsAddModalOpen(true);
         return Promise.resolve();
@@ -180,12 +269,14 @@ export default function MyPositionsPage() {
                     portfolio_id: currentPortfolio.portfolio_id || 'default',
                     quantity: parseFloat(formData.quantity),
                     invested_amount: parseFloat(formData.invested_amount),
+                    transaction_type: formData.transaction_type || 'BUY',
                 }),
             });
 
             if (!response.ok) throw new Error('Failed to add position');
 
-            setFormData({ symbol: '', quantity: '', buy_date: '', invested_amount: '' });
+            setFormData({ symbol: '', quantity: '', buy_date: '', invested_amount: '', transaction_type: 'BUY' });
+            setSelectedStockOption('');
             setIsAddModalOpen(false);
             fetchPositions();
         } catch (err: any) {
@@ -244,7 +335,8 @@ export default function MyPositionsPage() {
     }
 
     const selectedGroup = groupedPositions.find(g => g.symbol === selectedSymbol);
-    const totalInvested = positions.reduce((sum, p) => sum + p.invested_amount, 0);
+    const activePositionsForTotal = applyFifo(positions, false);
+    const totalInvested = activePositionsForTotal.reduce((sum, p) => sum + p.invested_amount, 0);
 
     return (
         <div className="flex flex-col h-screen relative overflow-hidden bg-black">
@@ -276,7 +368,11 @@ export default function MyPositionsPage() {
                     />
                     <div className="bg-gradient-to-r from-blue-500 to-emerald-500 rounded-xl p-0.5">
                         <Button
-                            onClick={() => setIsAddModalOpen(true)}
+                            onClick={() => {
+                                setSelectedStockOption('');
+                                setFormData({ symbol: '', quantity: '', buy_date: '', invested_amount: '', transaction_type: 'BUY' });
+                                setIsAddModalOpen(true);
+                            }}
                             className="bg-black hover:bg-zinc-900 text-white gap-2 font-semibold text-sm h-9 px-5 rounded-[11px]"
                         >
                             <Plus size={16} />
@@ -316,7 +412,11 @@ export default function MyPositionsPage() {
                         </p>
                         <div className="bg-gradient-to-r from-blue-500 to-emerald-500 rounded-xl p-0.5 inline-block">
                             <Button
-                                onClick={() => setIsAddModalOpen(true)}
+                                onClick={() => {
+                                    setSelectedStockOption('');
+                                    setFormData({ symbol: '', quantity: '', buy_date: '', invested_amount: '', transaction_type: 'BUY' });
+                                    setIsAddModalOpen(true);
+                                }}
                                 className="bg-black hover:bg-zinc-900 text-white gap-2 font-semibold text-sm h-9 px-5 rounded-[11px]"
                             >
                                 <Plus size={16} />
@@ -466,6 +566,7 @@ export default function MyPositionsPage() {
                                     <thead>
                                         <tr className="border-b border-zinc-800/40">
                                             <th className="text-left p-3 text-zinc-400 text-sm font-medium">Date</th>
+                                            <th className="text-center p-3 text-zinc-400 text-sm font-medium">Type</th>
                                             <th className="text-right p-3 text-zinc-400 text-sm font-medium">Quantity</th>
                                             <th className="text-right p-3 text-zinc-400 text-sm font-medium">Price</th>
                                             <th className="text-right p-3 text-zinc-400 text-sm font-medium">Amount</th>
@@ -473,48 +574,58 @@ export default function MyPositionsPage() {
                                         </tr>
                                     </thead>
                                     <tbody>
-                                        {selectedGroup.transactions.map((transaction, idx) => (
-                                            <tr
-                                                key={transaction.position_id}
-                                                className={`border-b border-zinc-800/20 hover:bg-zinc-800/20 transition-colors ${idx === selectedGroup.transactions.length - 1 ? 'border-b-0' : ''
-                                                    }`}
-                                            >
-                                                <td className="p-3">
-                                                    <div className="flex items-center gap-2">
-                                                        <Calendar className="w-4 h-4 text-blue-400" />
-                                                        <span className="text-white text-sm">
-                                                            {new Date(transaction.buy_date).toLocaleDateString('en-IN', {
-                                                                day: 'numeric',
-                                                                month: 'short',
-                                                                year: 'numeric'
-                                                            })}
+                                        {selectedGroup.transactions.map((transaction, idx) => {
+                                            const isSell = transaction.transaction_type === 'SELL' || transaction.quantity < 0;
+                                            return (
+                                                <tr
+                                                    key={transaction.position_id}
+                                                    className={`border-b border-zinc-800/20 hover:bg-zinc-800/20 transition-colors ${idx === selectedGroup.transactions.length - 1 ? 'border-b-0' : ''
+                                                        }`}
+                                                >
+                                                    <td className="p-3">
+                                                        <div className="flex items-center gap-2">
+                                                            <Calendar className="w-4 h-4 text-blue-400" />
+                                                            <span className="text-white text-sm">
+                                                                {new Date(transaction.buy_date).toLocaleDateString('en-IN', {
+                                                                    day: 'numeric',
+                                                                    month: 'short',
+                                                                    year: 'numeric'
+                                                                })}
+                                                            </span>
+                                                        </div>
+                                                    </td>
+                                                    <td className="p-3 text-center">
+                                                        <span className={`px-2 py-0.5 rounded text-xs font-bold ${
+                                                            isSell ? 'bg-red-500/10 text-red-400 border border-red-500/20' : 'bg-green-500/10 text-green-400 border border-green-500/20'
+                                                        }`}>
+                                                            {isSell ? 'SELL' : 'BUY'}
                                                         </span>
-                                                    </div>
-                                                </td>
-                                                <td className="p-3 text-right text-zinc-300 text-sm">
-                                                    {transaction.quantity.toFixed(2)}
-                                                </td>
-                                                <td className="p-3 text-right text-zinc-300 text-sm">
-                                                    ₹{(transaction.invested_amount / transaction.quantity).toFixed(2)}
-                                                </td>
-                                                <td className="p-3 text-right">
-                                                    <span className="text-green-400 font-semibold text-sm">
-                                                        ₹{transaction.invested_amount.toLocaleString('en-IN')}
-                                                    </span>
-                                                </td>
-                                                <td className="p-3 text-right">
-                                                    <button
-                                                        onClick={(e) => {
-                                                            e.stopPropagation();
-                                                            setPositionToDelete({ id: transaction.position_id, symbol: selectedGroup.symbol });
-                                                        }}
-                                                        className="w-8 h-8 rounded-lg bg-red-500/10 hover:bg-red-500/20 flex items-center justify-center transition-colors ml-auto"
-                                                    >
-                                                        <Trash2 className="w-4 h-4 text-red-400" />
-                                                    </button>
-                                                </td>
-                                            </tr>
-                                        ))}
+                                                    </td>
+                                                    <td className="p-3 text-right text-zinc-300 text-sm">
+                                                        {Math.abs(transaction.quantity).toFixed(2)}
+                                                    </td>
+                                                    <td className="p-3 text-right text-zinc-300 text-sm">
+                                                        ₹{Math.abs(transaction.invested_amount / transaction.quantity).toFixed(2)}
+                                                    </td>
+                                                    <td className="p-3 text-right">
+                                                        <span className={`${isSell ? 'text-red-400' : 'text-green-400'} font-semibold text-sm`}>
+                                                            {isSell ? '-' : '+'} ₹{Math.abs(transaction.invested_amount).toLocaleString('en-IN')}
+                                                        </span>
+                                                    </td>
+                                                    <td className="p-3 text-right">
+                                                        <button
+                                                            onClick={(e) => {
+                                                                e.stopPropagation();
+                                                                setPositionToDelete({ id: transaction.position_id, symbol: selectedGroup.symbol });
+                                                            }}
+                                                            className="w-8 h-8 rounded-lg bg-red-500/10 hover:bg-red-500/20 flex items-center justify-center transition-colors ml-auto"
+                                                        >
+                                                            <Trash2 className="w-4 h-4 text-red-400" />
+                                                        </button>
+                                                    </td>
+                                                </tr>
+                                            );
+                                        })}
                                     </tbody>
                                 </table>
                             </div>
@@ -538,7 +649,11 @@ export default function MyPositionsPage() {
                         <div className="p-5 border-b border-zinc-800 flex justify-between items-center">
                             <h3 className="text-2xl font-bold text-white">Add Position</h3>
                             <button
-                                onClick={() => setIsAddModalOpen(false)}
+                                onClick={() => {
+                                    setIsAddModalOpen(false);
+                                    setSelectedStockOption('');
+                                    setFormData({ symbol: '', quantity: '', buy_date: '', invested_amount: '', transaction_type: 'BUY' });
+                                }}
                                 className="w-10 h-10 rounded-xl bg-zinc-800/50 hover:bg-zinc-800 flex items-center justify-center transition-colors"
                             >
                                 <X className="w-5 h-5 text-zinc-400" />
@@ -554,17 +669,60 @@ export default function MyPositionsPage() {
 
                             <div>
                                 <label className="block text-sm font-medium text-zinc-400 mb-2">
+                                    Transaction Type
+                                </label>
+                                <select
+                                    value={formData.transaction_type}
+                                    onChange={(e) => setFormData({ ...formData, transaction_type: e.target.value })}
+                                    className="w-full bg-zinc-800/50 border border-zinc-700 rounded-xl px-4 py-2.5 text-white placeholder-zinc-500 focus:outline-none focus:border-blue-500 transition-colors"
+                                >
+                                    <option value="BUY">BUY</option>
+                                    <option value="SELL">SELL</option>
+                                </select>
+                            </div>
+
+                            <div>
+                                <label className="block text-sm font-medium text-zinc-400 mb-2">
                                     Stock Symbol
                                 </label>
-                                <input
-                                    type="text"
-                                    required
-                                    value={formData.symbol}
-                                    onChange={(e) => setFormData({ ...formData, symbol: e.target.value.toUpperCase() })}
-                                    className="w-full bg-zinc-800/50 border border-zinc-700 rounded-xl px-4 py-2.5 text-white placeholder-zinc-500 focus:outline-none focus:border-blue-500 transition-colors"
-                                    placeholder="e.g., RELIANCE"
-                                />
+                                <select
+                                    value={selectedStockOption}
+                                    onChange={(e) => {
+                                        const val = e.target.value;
+                                        setSelectedStockOption(val);
+                                        if (val === 'NEW') {
+                                            setFormData({ ...formData, symbol: '' });
+                                        } else {
+                                            setFormData({ ...formData, symbol: val });
+                                        }
+                                    }}
+                                    className="w-full bg-zinc-800/50 border border-zinc-700 rounded-xl px-4 py-2.5 text-white focus:outline-none focus:border-blue-500 transition-colors"
+                                >
+                                    <option value="">Select a stock...</option>
+                                    {groupedPositions.map(group => (
+                                        <option key={group.symbol} value={group.symbol}>
+                                            {group.symbol}
+                                        </option>
+                                    ))}
+                                    <option value="NEW">+ Add New Stock (Enter Symbol)...</option>
+                                </select>
                             </div>
+
+                            {selectedStockOption === 'NEW' && (
+                                <div className="mt-3">
+                                    <label className="block text-sm font-medium text-zinc-400 mb-2">
+                                        New Stock Symbol
+                                    </label>
+                                    <input
+                                        type="text"
+                                        required
+                                        value={formData.symbol}
+                                        onChange={(e) => setFormData({ ...formData, symbol: e.target.value.toUpperCase() })}
+                                        className="w-full bg-zinc-800/50 border border-zinc-700 rounded-xl px-4 py-2.5 text-white placeholder-zinc-500 focus:outline-none focus:border-blue-500 transition-colors"
+                                        placeholder="e.g., RELIANCE"
+                                    />
+                                </div>
+                            )}
 
                             <div>
                                 <label className="block text-sm font-medium text-zinc-400 mb-2">
@@ -612,7 +770,11 @@ export default function MyPositionsPage() {
                             <div className="flex gap-3 pt-2">
                                 <button
                                     type="button"
-                                    onClick={() => setIsAddModalOpen(false)}
+                                    onClick={() => {
+                                        setIsAddModalOpen(false);
+                                        setSelectedStockOption('');
+                                        setFormData({ symbol: '', quantity: '', buy_date: '', invested_amount: '', transaction_type: 'BUY' });
+                                    }}
                                     className="flex-1 bg-zinc-800/50 hover:bg-zinc-800 text-white font-semibold py-2.5 rounded-xl transition-colors"
                                 >
                                     Cancel

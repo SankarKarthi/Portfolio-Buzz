@@ -38,16 +38,28 @@ class MFPosition:
         position_id = str(uuid.uuid4())
         now = datetime.utcnow()
         
+        txn_type = data.get("transaction_type", "BUY").upper()
+        units = float(data.get("units", 0))
+        invested = float(data.get("invested_amount", 0))
+        
+        if txn_type == "SELL":
+            units = -abs(units)
+            invested = -abs(invested)
+        else:
+            units = abs(units)
+            invested = abs(invested)
+            
         position_doc = {
             "position_id": position_id,
             "user_email": data.get("user_email").lower(),
             "scheme_code": str(data.get("scheme_code", "")).strip(),
             "scheme_name": data.get("scheme_name", ""),
-            "units": float(data.get("units", 0)),
+            "units": units,
             "purchase_date": data.get("purchase_date"),  # ISO format YYYY-MM-DD
-            "invested_amount": float(data.get("invested_amount", 0)),
+            "invested_amount": invested,
             "purchase_nav": float(data.get("purchase_nav", 0)),
             "portfolio_id": data.get("portfolio_id", "default"),
+            "transaction_type": txn_type,
             "created_at": now.isoformat(),
             "updated_at": now.isoformat()
         }
