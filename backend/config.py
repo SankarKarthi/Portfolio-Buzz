@@ -30,6 +30,8 @@ class Config:
     ALPHA_VANTAGE_API_KEY = os.getenv('ALPHA_VANTAGE_API_KEY')
     FINNHUB_KEY = os.getenv('FINNHUB_KEY')
     PERPLEXITY_API_KEY = os.getenv('PERPLEXITY_API_KEY')
+    KITE_API_KEY = os.getenv('KITE_API_KEY', 'h12cv6ii0emzvrd9')
+    KITE_API_SECRET = os.getenv('KITE_API_SECRET', 'cikd2322f45vbw7rfikwjas4e5kibt2p')
     
     # Email Configuration (for alerts)
     SMTP_SERVER = os.getenv('SMTP_SERVER')

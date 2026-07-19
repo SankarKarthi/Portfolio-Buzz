@@ -82,6 +82,9 @@ def create_app(config_name='development'):
     from routes.mf_portfolio_routes import mf_portfolio_bp
     app.register_blueprint(mf_portfolio_bp)
     
+    from routes.kite_routes import kite_bp
+    app.register_blueprint(kite_bp)
+    
     # Request timing and memory logging for Render free tier monitoring
     import time
     import gc
