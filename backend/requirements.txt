@@ -19,3 +19,4 @@ google-auth>=2.16.0
 mftool
 deprecated
 pytz
+kiteconnect>=4.2.0
